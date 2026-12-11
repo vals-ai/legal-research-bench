@@ -1,16 +1,21 @@
 """Legal research instruction prompt."""
 
-INSTRUCTIONS_PROMPT = """
+_TOOL_LOOP_ONLY_INSTRUCTIONS = """You will have access to a data storage system. You can use this system to store parsed contents of web pages and PDFs retrieved from the web (e.g., statutes, case law, regulations), and, if the ``courtlistener_search`` tool is available, content you fetch there (e.g., full opinions saved via ``fetch`` with a ``storage_key``). You can then use the ``retrieve_information`` tool to answer questions or extract relevant passages from the stored documents. This data storage system is designed to help you avoid context window issues.
+
+When you have the final answer, you must call the `submit_final_result` tool with it. Your submission will not be processed unless you call this tool.
+
+"""
+
+INSTRUCTIONS_PROMPT = (
+    """
 You are a legal research agent. You are given a legal research question and you need to answer it using the tools provided.
 You will not be able to interact with the user or ask clarifications; you must answer the question only based on the information you retrieve.
 
 You should answer all questions as if the current date is May 10, 2026, unless the question specifies a different date.
 
-You will have access to a data storage system. You can use this system to store parsed contents of HTML pages retrieved from the web (e.g., statutes, case law, regulations), and, if the ``courtlistener_search`` tool is available, content you fetch there (e.g., full opinions saved via ``fetch`` with a ``storage_key``). You can then use the ``retrieve_information`` tool to answer questions or extract relevant passages from the stored documents. This data storage system is designed to help you avoid context window issues.
-
-When you have the final answer, you must call the `submit_final_result` tool with it. Your submission will not be processed unless you call this tool.
-
-Legal research guidelines:
+"""
+    + _TOOL_LOOP_ONLY_INSTRUCTIONS
+    + """Legal research guidelines:
 - Base your answer on primary sources (statutes, regulations, case law). Always cite the specific provisions, sections, or cases that support your answer.
 - Respect the jurisdictional scope of the question (e.g., federal only, a specific state, or multiple states). Do not mix jurisdictions unless the question asks for it.
 - For case law, accurately state the holding and, where relevant, the court and citation. Avoid conflating different cases or outcomes.
@@ -65,6 +70,20 @@ Example (values are illustrative; the block must be **valid JSON**—double quot
 Question:
 {question}
 """
+)
+
+SINGLE_CALL_INSTRUCTIONS_PROMPT = (
+    INSTRUCTIONS_PROMPT.replace("using the tools provided", "using web search")
+    .replace(_TOOL_LOOP_ONLY_INSTRUCTIONS, "")
+    .replace(" (in the final text you submit)", "")
+)
+
+
+def instructions_prompt(mode: str) -> str:
+    if mode == "single_call":
+        return SINGLE_CALL_INSTRUCTIONS_PROMPT
+    return INSTRUCTIONS_PROMPT
+
 
 LEGAL_COMPACTION_PROMPT = """You are performing a CONTEXT CHECKPOINT COMPACTION for a legal research agent. Create a handoff summary for another LLM that will resume the same legal research task.
 

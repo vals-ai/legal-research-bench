@@ -7,7 +7,9 @@ because the published ``model-library`` (0.1.25) does not yet expose
 ``Agent`` subclass that runs that compaction loop.
 """
 
+import os
 from pathlib import Path
+from typing import Literal
 
 from model_library.agent import (
     AgentConfig,
@@ -21,13 +23,13 @@ from model_library.agent import (
 from model_library.base import LLM, LLMConfig, RawResponse, TextInput
 from model_library.base.input import InputItem
 from model_library.registry_utils import get_registry_model
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .compaction_agent import LegalAgent
 from .compaction_config import DEFAULT_SUMMARY_PREFIX, HistoryCompaction
 from .exceptions import RetryExhaustedError
 from .history_compaction import llm_summary_compactor
-from .prompt import INSTRUCTIONS_PROMPT, LEGAL_COMPACTION_PROMPT
+from .prompt import LEGAL_COMPACTION_PROMPT, instructions_prompt
 from .tools import (
     VALID_TOOLS,
     CourtListenerSearch,
@@ -39,19 +41,37 @@ from .tools import (
 )
 
 DEFAULT_TIME_LIMIT_SECONDS = 10800  # 3 hours
+AgentMode = Literal["tool_loop", "single_call"]
+
+
+def _default_tools() -> list[str]:
+    names = [
+        name.strip()
+        for name in os.environ.get("LEGAL_AGENT_TOOLS", "").split(",")
+        if name.strip()
+    ]
+    return names or list(VALID_TOOLS)
+
+
+def _default_mode() -> AgentMode:
+    if os.environ.get("LEGAL_AGENT_MODE", "").strip() == "single_call":
+        return "single_call"
+    return "tool_loop"
 
 
 class Parameters(BaseModel):
     model_name: str
-    tools: list[str] = VALID_TOOLS
+    mode: AgentMode = Field(default_factory=_default_mode)
+    tools: list[str] = Field(default_factory=_default_tools)
     llm_config: LLMConfig
     max_time_seconds: int = DEFAULT_TIME_LIMIT_SECONDS
     max_turns: int | None = None
 
 
-def build_input(question: str) -> list[InputItem]:
+def build_input(question: str, mode: AgentMode | None = None) -> list[InputItem]:
     """Format a single question into the agent's initial input."""
-    return [TextInput(text=INSTRUCTIONS_PROMPT.format(question=question))]
+    prompt = instructions_prompt(mode or _default_mode())
+    return [TextInput(text=prompt.format(question=question))]
 
 
 def create_llm(parameters: Parameters) -> LLM:
@@ -66,13 +86,31 @@ def get_agent(
 ) -> LegalAgent:
     """Build the legal-research agent.
 
-    Time-bounded (no turn limit unless ``parameters.max_turns`` is set) and
+    Single-call mode returns one model response without local tools or compaction.
+    Tool-loop mode is time-bounded (no turn limit unless ``parameters.max_turns`` is set) and
     configured to keep running through text-only model turns, so the agent only
     terminates when ``submit_final_result`` is called or the time/turn budget
     runs out.
     """
     if llm is None:
         llm = create_llm(parameters)
+
+    if parameters.mode == "single_call":
+        return LegalAgent(
+            llm=llm,
+            tools=[],
+            name="legal",
+            log_dir=log_dir or Path("logs"),
+            config=AgentConfig(
+                turn_limit=None,
+                time_limit=TimeLimit(max_seconds=parameters.max_time_seconds),
+            ),
+            hooks=AgentHooks(
+                before_query=default_before_query,
+                should_stop=lambda turn_result: True,
+            ),
+            compaction_hook=None,
+        )
 
     available_tools: dict[str, type[Tool]] = {
         "web_search": TavilyWebSearch,

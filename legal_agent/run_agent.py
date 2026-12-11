@@ -77,7 +77,9 @@ async def run_questions(
         async with semaphore:
             try:
                 agent = get_agent(parameters, log_dir=log_dir)
-                return await agent.run(build_input(question), question_id=f"q{index:03d}")
+                return await agent.run(
+                    build_input(question, parameters.mode), question_id=f"q{index:03d}"
+                )
             except Exception as exc:  # keep one bad question from sinking the batch
                 return exc
 
@@ -150,9 +152,8 @@ async def main() -> None:
         "--tools",
         type=str,
         nargs="+",
-        default=VALID_TOOLS,
         choices=VALID_TOOLS,
-        help="List of tools to make available to the agent",
+        help="Tools to use in tool-loop mode (default: LEGAL_AGENT_TOOLS, or all tools)",
     )
     parser.add_argument(
         "--max-tokens",
@@ -205,7 +206,7 @@ async def main() -> None:
 
     parameters = Parameters(
         model_name=args.model,
-        tools=args.tools,
+        **({"tools": args.tools} if args.tools is not None else {}),
         max_time_seconds=args.max_time,
         max_turns=args.max_turns,
         llm_config=LLMConfig(max_tokens=args.max_tokens, temperature=args.temperature),

@@ -16,6 +16,7 @@ dependencies = [
     "dotenv>=0.9.9",
     "httpx",
     "model-library==0.1.25",
+    "pypdf[crypto]>=6.18.0",
     "python-dotenv>=1.0.0",
     "tavily-python>=0.7.23",
     "tqdm>=4.66.0",

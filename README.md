@@ -5,7 +5,7 @@ Our Legal Research Agent benchmark evaluates LLMs on their ability to use tools 
 The agent has access to the following tools:
 
 - `web_search`: Search the web for information (via Tavily)
-- `parse_html_page`: Fetch a web page (e.g. a statute, regulation, or opinion), strip it to text, and store it in the agent's data storage
+- `parse_html_page`: Fetch a web page or PDF (e.g. a statute, regulation, or opinion), extract its text, and store it in the agent's data storage. Image-only PDFs are not supported.
 - `retrieve_information`: Query stored documents with the active LLM using `{{key}}` references
 - `courtlistener_search`: Search and retrieve U.S. federal and state court opinions, dockets, judges, and citations via [CourtListener](https://www.courtlistener.com/)
 
@@ -74,11 +74,11 @@ legal-research --question-file data/public.json
 
 `--question-file` accepts a `.json` file (a list of question strings, a list of objects with a `question` field, or an object with a top-level `questions` list) or a `.txt` file with one question per line.
 
-The default configuration is the one we used to run the benchmark.
+The default mode, `tool_loop`, lets the model use research tools across multiple turns. Set `LEGAL_AGENT_MODE=single_call` in `.env` or the environment to return the text of one model query. This mode does not use the local tools or history compaction; choose a model configuration with built-in web search for research.
 
 ### Tools
 
-By default the agent gets the full tool set. Restrict it with `--tools`:
+In tool-loop mode, the agent gets the full tool set by default. Set `LEGAL_AGENT_TOOLS` to a comma-separated list to use a subset, or override it with `--tools`:
 
 ```
 legal-research --question-file data/public.json --tools web_search parse_html_page retrieve_information courtlistener_search

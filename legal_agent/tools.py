@@ -1,13 +1,16 @@
+import asyncio
 import json
 import logging
 import os
 import re
+from io import BytesIO
 from typing import Any
 
 import aiohttp
 from bs4 import BeautifulSoup
 from model_library.agent import Tool, ToolOutput
 from model_library.base import LLM
+from pypdf import PdfReader
 from tavily import AsyncTavilyClient
 
 from .exceptions import (
@@ -158,16 +161,45 @@ class TavilyWebSearch(Tool):
             return ToolOutput(output=error_msg, error=error_msg)
 
 
+MAX_PDF_PAGES = 2_000
+MAX_SUBSTITUTED_CHARS = 1_000_000
+_pdf_extraction_slots = asyncio.Semaphore(4)
+
+
+def _pdf_to_text(raw_bytes: bytes, url: str) -> str:
+    try:
+        pages = PdfReader(BytesIO(raw_bytes)).pages
+        text = "\n".join(page.extract_text() for page in pages[:MAX_PDF_PAGES])
+    except Exception as e:
+        raise ValueError(f"{url} could not be read as a PDF: {e}") from e
+
+    if not text.strip():
+        raise ValueError(
+            f"{url} has no extractable text across {len(pages)} pages; it is probably a "
+            "scan. Try another source for this content."
+        )
+
+    if len(pages) > MAX_PDF_PAGES:
+        text += (
+            f"\n\n[TRUNCATED: this PDF has {len(pages):,} pages and only the first "
+            f"{MAX_PDF_PAGES:,} were read.]"
+        )
+    return text
+
+
 class ParseHtmlPage(Tool):
     name = "parse_html_page"
     description = (
-        "This tool is used to parse the contents of an HTML page and save it to the agent's data storage system. "
-        "The tool will retrieve the HTML page from the URL provided, then parse it from HTML to plain text. "
+        "This tool is used to parse the contents of a web page or PDF and save it to the agent's data storage system. "
+        "The tool will retrieve the document from the URL provided, then parse it to plain text. "
         "Finally, it will save it to the agent's data storage system under the key provided. "
-        "You can use the retrieve_information tool to later retrieve information about the stored page."
+        "You can use the retrieve_information tool to later retrieve information about the stored document."
     )
     parameters: dict[str, Any] = {
-        "url": {"type": "string", "description": "The URL of the HTML page to parse"},
+        "url": {
+            "type": "string",
+            "description": "The URL of the web page or PDF to parse",
+        },
         "key": {
             "type": "string",
             "description": "The key to use when saving the result in the conversation's data storage.",
@@ -182,7 +214,7 @@ class ParseHtmlPage(Tool):
                 async with session.get(
                     url,
                     timeout=aiohttp.ClientTimeout(total=60),
-                    headers={"User-Agent": "ValsAI/katrina@vals.ai"},
+                    headers={"User-Agent": "ValsAI/contact@vals.ai"},
                 ) as response:
                     response.raise_for_status()
                     raw_bytes = await response.read()
@@ -194,14 +226,23 @@ class ParseHtmlPage(Tool):
                     )
                 raise
 
-        # Pass raw bytes so BeautifulSoup's UnicodeDammit can fall back from the
-        # server-declared charset through <meta charset> and chardet to a lossy
-        # decode, avoiding UnicodeDecodeError on non-UTF-8 pages.
-        soup = BeautifulSoup(raw_bytes, "html.parser", from_encoding=declared_charset)
-        for script_or_style in soup(["script", "style"]):
-            _ = script_or_style.extract()
-
-        text = soup.get_text()
+        # PDFs can arrive as octet-stream from extensionless links.
+        if raw_bytes.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"%PDF-"):
+            async with _pdf_extraction_slots:
+                text = await asyncio.to_thread(_pdf_to_text, raw_bytes, url)
+        else:
+            # Pass raw bytes so BeautifulSoup can fall back from the declared charset.
+            soup = BeautifulSoup(
+                raw_bytes, "html.parser", from_encoding=declared_charset
+            )
+            if soup.contains_replacement_characters:
+                raise ValueError(
+                    f"{url} did not decode as text, so it is neither a web page nor a PDF. "
+                    "Try another source for this content."
+                )
+            for script_or_style in soup(["script", "style"]):
+                _ = script_or_style.extract()
+            text = soup.get_text()
         lines = (line.strip() for line in text.splitlines())
         chunks = (phrase.strip() for line in lines for phrase in line.split("  "))
         text = "\n".join(chunk for chunk in chunks if chunk)
@@ -212,14 +253,14 @@ class ParseHtmlPage(Tool):
         self, output: str, key: str, state: dict[str, Any]
     ) -> str:
         if not output:
-            raise ValueError("HTML output was empty")
+            raise ValueError("Document output was empty")
 
         tool_result = ""
         if key in state:
             tool_result = "WARNING: The key already exists in the data storage. The new result overwrites the old one.\n"
         tool_result += (
-            f"SUCCESS: The result has been saved to the data storage under the key: {key}."
-            + "\n"
+            f"SUCCESS: The result has been saved to the data storage under the key: {key} "
+            f"({len(output):,} characters).\n"
         )
 
         state[key] = output
@@ -352,27 +393,29 @@ class RetrieveInformation(Tool):
         prompt: str,
         ranges_dict: dict[str, tuple[int, int]],
         state: dict[str, Any],
+        truncated: dict[str, tuple[int, int, int]],
     ) -> str:
         """Substitute data storage content into prompt placeholders, applying character ranges."""
-        keys = re.findall(r"{{([^{}]+)}}", prompt)
-        formatted_data = {}
 
-        for key in keys:
+        def replace(match: re.Match[str]) -> str:
+            key = match.group(1)
             doc_content = state[key]
+            start = 0
             if key in ranges_dict:
-                start_idx, end_idx = ranges_dict[key]
-                formatted_data[key] = doc_content[start_idx:end_idx]
-            else:
-                formatted_data[key] = doc_content
+                start, end_idx = ranges_dict[key]
+                doc_content = doc_content[start:end_idx]
 
-        formatted_prompt = re.sub(r"{{([^{}]+)}}", r"{\1}", prompt)
+            if len(doc_content) <= MAX_SUBSTITUTED_CHARS:
+                return doc_content
 
-        try:
-            return formatted_prompt.format(**formatted_data)
-        except KeyError as e:
-            raise KeyError(
-                f"ERROR: The key {str(e)} was not found in the data storage. Available keys are: {', '.join(state.keys())}"
+            end = start + MAX_SUBSTITUTED_CHARS
+            truncated[key] = (start, end, len(state[key]))
+            return doc_content[:MAX_SUBSTITUTED_CHARS] + (
+                f"\n\n[TRUNCATED: characters {start:,} to {end:,} of this document are "
+                f"shown; it continues to character {start + len(doc_content):,}.]"
             )
+
+        return re.sub(r"{{([^{}]+)}}", replace, prompt)
 
     async def execute(
         self, args: dict[str, Any], state: dict[str, Any], logger: logging.Logger
@@ -384,10 +427,16 @@ class RetrieveInformation(Tool):
                 input_character_ranges = []
 
             ranges_dict = self._validate_inputs(prompt, input_character_ranges, state)
-            prompt = self._format_prompt(prompt, ranges_dict, state)
+            truncated: dict[str, tuple[int, int, int]] = {}
+            prompt = self._format_prompt(prompt, ranges_dict, state, truncated)
             response = await self._llm.query(prompt)
+            notes = [
+                f"NOTE: '{key}' was read from characters {start:,} to {end:,} of {total:,}. "
+                "Call again with input_character_ranges to read another part."
+                for key, (start, end, total) in truncated.items()
+            ]
             return ToolOutput(
-                output=response.output_text_str,
+                output="\n".join([response.output_text_str, *notes]),
                 metadata=response.metadata,
             )
         except Exception as e:
